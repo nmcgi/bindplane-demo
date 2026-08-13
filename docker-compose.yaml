@@ -1,0 +1,67 @@
+# checkout-service + load generator + a Bindplane-managed BDOT collector.
+#
+#   cp .env.example .env      # paste your OPAMP_SECRET_KEY from Bindplane
+#   make up
+#
+# The collector starts with no pipeline of its own: you build it at
+# app.bindplane.com. Give it an OTLP source (4317) and File sources pointed at
+# /var/log/checkout/{app.json,access.log,runtime.log}.
+
+services:
+  checkout-service:
+    build: .
+    container_name: checkout-service
+    ports:
+      - "8080:8080"
+    environment:
+      OTEL_SERVICE_NAME: checkout-service
+      OTEL_EXPORTER_OTLP_ENDPOINT: collector:4317
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+      DEPLOYMENT_ENV: demo
+      LOG_DIR: /var/log/checkout
+      LOG_LEVEL: debug
+      # Starting chaos dials; change them live via POST /admin/chaos.
+      ERROR_RATE: "0.08"
+      PII_RATE: "0.15"
+      PANIC_RATE: "0.02"
+      NOISE_LOGS: "3"
+    volumes:
+      - applogs:/var/log/checkout
+    depends_on:
+      - collector
+
+  loadgen:
+    build: .
+    container_name: checkout-loadgen
+    entrypoint: ["/usr/local/bin/loadgen"]
+    environment:
+      TARGET: http://checkout-service:8080
+      RPS: "5"
+      WORKERS: "8"
+      BURST: "true"
+    depends_on:
+      - checkout-service
+
+  collector:
+    image: ghcr.io/observiq/bindplane-agent:1.84.0
+    container_name: bdot-collector
+    hostname: bdot-collector
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "13133:13133" # health check
+      - "55679:55679" # zPages
+    environment:
+      # Bindplane Cloud. Overridable via .env if you ever point elsewhere.
+      OPAMP_ENDPOINT: ${OPAMP_ENDPOINT:-wss://app.bindplane.com/v1/opamp}
+      OPAMP_SECRET_KEY: ${OPAMP_SECRET_KEY:?copy .env.example to .env and paste the key from app.bindplane.com -> Agents -> Install Agent}
+      OPAMP_LABELS: ${OPAMP_LABELS:-app=checkout,env=demo,ephemeral=true}
+      MANAGER_YAML_PATH: /etc/otel/storage/manager.yaml
+    volumes:
+      - collector-storage:/etc/otel/storage
+      # The collector reads the app's log files straight off the shared volume.
+      - applogs:/var/log/checkout:ro
+
+volumes:
+  applogs:
+  collector-storage:

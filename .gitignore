@@ -1,0 +1,47 @@
+# Build output
+bin/
+*.exe
+
+# Telemetry the app writes at runtime: app.json, access.log, runtime.log.
+# These are regenerated on every run and get large fast.
+logs/
+
+# Collector output when experimenting with a file exporter locally
+out/
+collected-logs.json
+
+# Secrets: OPAMP_SECRET_KEY lives here. .env.example is the tracked template.
+.env
+.env.*
+!.env.example
+
+# Go
+vendor/
+*.test
+*.out
+go.work
+go.work.sum
+
+# Claude Code local overrides (.claude/settings.json is shareable if you add one)
+.claude/settings.local.json
+
+# Emacs
+# backups
+*~
+# auto-save files
+\#*\#
+# lock files (symlinks to user@host.pid)
+.\#*
+auto-save-list/
+.emacs.desktop
+.emacs.desktop.lock
+tramp
+*.elc
+/TAGS
+/eshell/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

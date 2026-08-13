@@ -1,0 +1,18 @@
+# Keep secrets out of the build context and the cached builder layer.
+.env
+.env.*
+!.env.example
+
+# Runtime output — regenerated in the container, and large.
+logs/
+bin/
+
+.git
+.gitignore
+.dockerignore
+.claude/
+
+# Docs and compose files are not needed to compile the binaries.
+*.md
+docker-compose*.yaml
+Makefile
