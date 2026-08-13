@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -17,8 +18,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/noahmcgivern/bindplane-demo/internal/applog"
-	"github.com/noahmcgivern/bindplane-demo/internal/scenario"
+	"github.com/nmcgi/bindplane-demo/internal/applog"
+	"github.com/nmcgi/bindplane-demo/internal/scenario"
 )
 
 // Server holds everything the handlers need.
@@ -34,11 +35,21 @@ type Server struct {
 	paymentLatency metric.Float64Histogram
 	inventory      metric.Int64UpDownCounter
 	activeCarts    metric.Int64UpDownCounter
+
+	// stock is the ledger behind the inventory counter. Without it the counter
+	// only ever decrements and ramps negative for the rest of the demo.
+	stockMu sync.Mutex
+	stock   map[string]*stockLevel
 }
+
+type stockLevel struct{ available, target int64 }
 
 // New builds the server and registers its metric instruments.
 func New(log *slog.Logger, access *applog.AccessLog, raw *applog.RawLog, knobs *scenario.Knobs, tracer trace.Tracer, meter metric.Meter) (*Server, error) {
-	s := &Server{Log: log, Access: access, Raw: raw, Knobs: knobs, Tracer: tracer}
+	s := &Server{
+		Log: log, Access: access, Raw: raw, Knobs: knobs, Tracer: tracer,
+		stock: make(map[string]*stockLevel, len(scenario.Catalog)),
+	}
 
 	var err error
 	if s.ordersTotal, err = meter.Int64Counter(
@@ -79,11 +90,57 @@ func New(log *slog.Logger, access *applog.AccessLog, raw *applog.RawLog, knobs *
 
 	// Seed inventory so the gauge does not start at zero.
 	for _, p := range scenario.Catalog {
-		s.inventory.Add(context.Background(), int64(200+rand.IntN(800)),
+		units := int64(200 + rand.IntN(800))
+		s.stock[p.SKU] = &stockLevel{available: units, target: units}
+		s.inventory.Add(context.Background(), units,
 			metric.WithAttributes(attribute.String("sku", p.SKU), attribute.String("category", p.Category)))
 	}
 
 	return s, nil
+}
+
+// reserve takes units off a SKU, never below zero, and mirrors the delta it
+// actually took onto the inventory counter. Returns the units reserved.
+func (s *Server) reserve(ctx context.Context, p scenario.Product, qty int) int64 {
+	s.stockMu.Lock()
+	level := s.stock[p.SKU]
+	taken := int64(qty)
+	if taken > level.available {
+		taken = level.available
+	}
+	level.available -= taken
+	s.stockMu.Unlock()
+
+	if taken > 0 {
+		s.inventory.Add(ctx, -taken, metric.WithAttributes(
+			attribute.String("sku", p.SKU),
+			attribute.String("category", p.Category),
+		))
+	}
+	return taken
+}
+
+// Restock tops every SKU back up towards its starting level, which is what
+// keeps checkout.inventory.available oscillating in a plausible band instead of
+// falling forever. Called by the sync-inventory background job.
+func (s *Server) Restock(ctx context.Context) int64 {
+	var total int64
+	for _, p := range scenario.Catalog {
+		s.stockMu.Lock()
+		level := s.stock[p.SKU]
+		added := min(int64(40+rand.IntN(120)), level.target-level.available)
+		level.available += added
+		s.stockMu.Unlock()
+
+		if added > 0 {
+			total += added
+			s.inventory.Add(ctx, added, metric.WithAttributes(
+				attribute.String("sku", p.SKU),
+				attribute.String("category", p.Category),
+			))
+		}
+	}
+	return total
 }
 
 // Routes returns the mux with access logging wrapped around it.
@@ -219,7 +276,8 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 	// A slice of requests log full customer records including card numbers,
 	// SSNs and bearer tokens. Point Bindplane's "Mask Sensitive Data"
 	// processor at this and watch it disappear downstream.
-	if scenario.Chance(knobs.PIIRate) {
+	leaking := scenario.Chance(knobs.PIIRate)
+	if leaking {
 		log.InfoContext(ctx, "customer profile loaded for fraud scoring",
 			slog.String("customer_id", customer.ID),
 			slog.String("customer_name", customer.Name),
@@ -228,7 +286,13 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 			slog.String("credit_card", customer.CardNum),
 			slog.String("ssn", customer.SSN),
 			slog.String("client_ip", customer.IP),
+			slog.String("device", customer.UserAgnt),
 			slog.String("authorization", customer.AuthTok))
+
+		// Also name the shopper in the access log's user field, so there is
+		// something to mask in the *unstructured* text surface too and not
+		// only in the JSON one.
+		setAccessUser(r.Context(), customer.Email)
 	}
 
 	// ---- stage 1: validate ----
@@ -238,27 +302,24 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 
 	// ---- stage 2: inventory ----
 	s.stage(ctx, "inventory.reserve", 18*time.Millisecond, func(ctx context.Context) {
-		s.inventory.Add(ctx, int64(-quantity), metric.WithAttributes(
-			attribute.String("sku", product.SKU),
-			attribute.String("category", product.Category),
-		))
+		reserved := s.reserve(ctx, product, quantity)
 		log.DebugContext(ctx, "inventory reserved",
-			slog.String("warehouse", "wh-"+customer.Region), slog.Int("units", quantity))
+			slog.String("warehouse", "wh-"+customer.Region), slog.Int64("units", reserved))
 	})
 
 	// ---- stage 3: payment ----
-	var paymentMS float64
-	s.stage(ctx, "payment.authorize", 60*time.Millisecond, func(ctx context.Context) {
-		start := time.Now()
+	// Timed across the whole stage, jitter included, so the histogram gets a
+	// real distribution rather than a spike at one value.
+	paymentDur := s.stage(ctx, "payment.authorize", 60*time.Millisecond, func(ctx context.Context) {
 		if knobs.ExtraLatencyMs > 0 {
 			time.Sleep(time.Duration(knobs.ExtraLatencyMs) * time.Millisecond)
 		}
-		paymentMS = float64(time.Since(start).Milliseconds()) + 60
-		s.paymentLatency.Record(ctx, paymentMS, metric.WithAttributes(
-			attribute.String("payment.method", paymentMethod),
-			attribute.String("gateway", "stripe-sim"),
-		))
 	})
+	paymentMS := float64(paymentDur.Microseconds()) / 1000
+	s.paymentLatency.Record(ctx, paymentMS, metric.WithAttributes(
+		attribute.String("payment.method", paymentMethod),
+		attribute.String("gateway", "stripe-sim"),
+	))
 
 	// ---- outcome ----
 	if scenario.Chance(knobs.ErrorRate) {
@@ -278,7 +339,11 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 		// multi-line text (the multiline-parsing demo) and to the structured
 		// logger as a single record (so it is still correlated to the trace).
 		if scenario.Chance(knobs.PanicRate / max(knobs.ErrorRate, 0.0001)) {
-			stack := scenario.StackTrace(orderID)
+			var leak *scenario.Customer
+			if leaking {
+				leak = &customer
+			}
+			stack := scenario.StackTrace(orderID, leak)
 			s.Raw.Write("ERROR", stack)
 			log.ErrorContext(ctx, "unhandled panic recovered",
 				slog.String("error_code", "UNHANDLED_PANIC"),
@@ -336,12 +401,15 @@ func (s *Server) recordOrder(ctx context.Context, outcome, paymentMethod string,
 	s.ordersTotal.Add(ctx, 1, metric.WithAttributes(attrs...))
 }
 
-// stage runs one child span with realistic jittered latency.
-func (s *Server) stage(ctx context.Context, name string, base time.Duration, fn func(context.Context)) {
+// stage runs one child span with realistic jittered latency and reports how
+// long the whole thing took.
+func (s *Server) stage(ctx context.Context, name string, base time.Duration, fn func(context.Context)) time.Duration {
 	ctx, span := s.Tracer.Start(ctx, name)
 	defer span.End()
+	start := time.Now()
 	time.Sleep(scenario.Jitter(base))
 	fn(ctx)
+	return time.Since(start)
 }
 
 func (s *Server) emitNoise(ctx context.Context, log *slog.Logger, n int) {
@@ -374,6 +442,7 @@ func (s *Server) handleSetChaos(w http.ResponseWriter, r *http.Request) {
 	applied := s.Knobs.Get()
 	s.Log.WarnContext(r.Context(), "chaos configuration changed",
 		slog.Float64("error_rate", applied.ErrorRate),
+		slog.Float64("panic_rate", applied.PanicRate),
 		slog.Float64("pii_rate", applied.PIIRate),
 		slog.Int("noise_logs_per_request", applied.NoiseLogsPerRequest),
 		slog.Int("extra_latency_ms", applied.ExtraLatencyMs),
@@ -384,6 +453,20 @@ func (s *Server) handleSetChaos(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // middleware & helpers
 // ---------------------------------------------------------------------------
+
+// accessInfo is a mutable box the access-log middleware puts in the request
+// context before calling the handler. A handler that learns who the shopper is
+// can then write it back for the log line, which the middleware alone could
+// never know.
+type accessInfo struct{ user string }
+
+type accessInfoKey struct{}
+
+func setAccessUser(ctx context.Context, user string) {
+	if info, ok := ctx.Value(accessInfoKey{}).(*accessInfo); ok {
+		info.user = user
+	}
+}
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -407,7 +490,8 @@ func (s *Server) withAccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r)
+		info := &accessInfo{}
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), accessInfoKey{}, info)))
 
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
@@ -415,6 +499,7 @@ func (s *Server) withAccessLog(next http.Handler) http.Handler {
 		}
 		s.Access.Write(applog.Entry{
 			RemoteAddr: host,
+			User:       info.user,
 			Time:       start,
 			Method:     r.Method,
 			Path:       r.URL.RequestURI(),

@@ -18,10 +18,10 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 
-	"github.com/noahmcgivern/bindplane-demo/internal/api"
-	"github.com/noahmcgivern/bindplane-demo/internal/applog"
-	"github.com/noahmcgivern/bindplane-demo/internal/scenario"
-	"github.com/noahmcgivern/bindplane-demo/internal/telemetry"
+	"github.com/nmcgi/bindplane-demo/internal/api"
+	"github.com/nmcgi/bindplane-demo/internal/applog"
+	"github.com/nmcgi/bindplane-demo/internal/scenario"
+	"github.com/nmcgi/bindplane-demo/internal/telemetry"
 )
 
 func main() {
@@ -86,7 +86,7 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	go backgroundJobs(ctx, pipeline.Logger)
+	go backgroundJobs(ctx, pipeline.Logger, srv)
 
 	pipeline.Logger.Info("checkout-service starting",
 		slog.String("addr", addr),
@@ -116,7 +116,7 @@ func run() error {
 // backgroundJobs emits telemetry that is not tied to an HTTP request:
 // scheduled work, warnings, and the occasional operational error. Without
 // this, every log in the pipeline has a trace ID and the demo looks too tidy.
-func backgroundJobs(ctx context.Context, logger *slog.Logger) {
+func backgroundJobs(ctx context.Context, logger *slog.Logger, srv *api.Server) {
 	tracer := otel.Tracer("checkout-service/jobs")
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -137,6 +137,15 @@ func backgroundJobs(ctx context.Context, logger *slog.Logger) {
 
 			logger.InfoContext(jobCtx, "scheduled job started", slog.String("job", job))
 			time.Sleep(scenario.Jitter(120 * time.Millisecond))
+
+			// sync-inventory is the one job that actually does something: it
+			// puts units back, so the inventory metric oscillates instead of
+			// ramping negative for the length of the demo.
+			if job == "sync-inventory" {
+				logger.InfoContext(jobCtx, "inventory replenished",
+					slog.String("job", job),
+					slog.Int64("units_added", srv.Restock(jobCtx)))
+			}
 
 			switch {
 			case scenario.Chance(0.15):

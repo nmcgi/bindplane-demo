@@ -78,18 +78,32 @@ exercise a *different* Bindplane source, so they are not interchangeable:
 |---|---|---|
 | stdout + `app.json` | `slog` via the fan-out handler | JSON parsing |
 | OTLP | `otelslog` bridge, same fan-out | OTLP source, native trace context |
-| `access.log` | `applog.AccessLog`, Apache-combined text | regex parsing |
-| `runtime.log` | `applog.RawLog`, genuine multi-line text | multiline / recombine |
+| `access.log` | `applog.AccessLog`, Apache-combined text | regex parsing, masking in text |
+| `runtime.log` | `applog.RawLog`, genuine multi-line text | multiline / recombine, masking after recombine |
 
-The slog handler chain is `traceContextHandler → fanoutHandler → [stdout JSON,
-app.json JSON, otelslog bridge]`. `traceContextHandler` injects
-`trace_id`/`span_id` for the flat sinks (the OTLP bridge carries trace context
-natively). `fanoutHandler.Handle` must pass `r.Clone()` to each child —
-`slog.Record` is not safe to hand to multiple consumers.
+PII deliberately reaches all four, not just the structured ones. The access
+log's combined-format *user* field carries the shopper's email whenever the PII
+gate fires: middleware cannot know who the shopper is, so `withAccessLog` puts a
+mutable `accessInfo` box in the request context and the handler calls
+`setAccessUser`. It stays `-` when `pii_rate` is 0.
+
+The slog handler chain is `fanoutHandler → [traceContextHandler → stdout JSON,
+traceContextHandler → app.json JSON, otelslog bridge]`. `traceContextHandler`
+wraps the flat sinks *individually* rather than the whole fan-out, because the
+OTLP bridge carries trace context natively and would otherwise get
+`trace_id`/`span_id` stamped on a second time as plain attributes. Keep it that
+way if you add a sink: wrap it only if it is flat.
+
+`fanoutHandler.Handle` must pass `r.Clone()` to each child — `slog.Record` is
+not safe to hand to multiple consumers — and it attempts every sink, joining
+errors, so one failing file cannot take the other three surfaces down with it.
 
 Stack traces intentionally go to **both** `runtime.log` (as raw multi-line
 text) and the structured logger (as one record with a `stack_trace` attribute),
-so the multiline demo and trace correlation both work.
+so the multiline demo and trace correlation both work. When the PII gate fires
+for that request, the dump also carries a `request context:` line of card
+numbers and tokens — masking then has to run *after* multiline recombination,
+which is the point.
 
 ### Coupling to the pipeline built in Bindplane
 
@@ -99,6 +113,7 @@ format and the pipeline keeps running while records silently stop matching.
 
 - `AccessLog.Write`'s format string ↔ the Apache/regex parser on `access.log`
 - `RawLog.Write`'s RFC3339 prefix ↔ the multiline `line_start_pattern` on `runtime.log`
+  (nothing else the panic dump emits may start with a timestamp, or it splits)
 - slog's `time` / `level` / `msg` keys ↔ the JSON parser and severity mapping on `app.json`
 
 The README's "Building the pipeline" section is the only written record of those

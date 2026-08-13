@@ -1,9 +1,9 @@
 # checkout-service — a Bindplane demo workload
 
 A small Go storefront API that emits **logs, metrics and traces continuously** in
-the messy shapes Bindplane exists to clean up — unparsed text logs, PII in log
+the messy shapes which Bindplane exists to clean up — unparsed text logs, PII in log
 bodies, multi-line stack traces, floods of low-value DEBUG, metrics whose
-cardinality you can blow up on command. Every one of those knobs is adjustable
+cardinality you can tune on command. Every one of those knobs is adjustable
 at runtime over HTTP, while the [Bindplane](https://bindplane.com) pipeline is
 running.
 
@@ -47,11 +47,6 @@ flowchart LR
     class cloud,dest ext
 ```
 
-Three containers, one volume. Solid arrows are telemetry; the dashed one is
-OpAMP — the collector ships with no pipeline of its own and receives its entire
-configuration from Bindplane, which is why nothing downstream is pinned in this
-repo.
-
 | Container | What it does |
 |---|---|
 | `checkout-service` | The API, on `localhost:8080`. Writes log files to the shared `applogs` volume. |
@@ -81,8 +76,7 @@ internal/api        HTTP handlers, spans, metric instruments
 | Metrics | `otlpmetricgrpc`, every 10s | Order counters, value + latency histograms, inventory, Go runtime |
 | Traces | `otlptracegrpc` | `orders.create` → validate → inventory → payment → persist |
 
-Every structured log carries `trace_id` / `span_id`, so log↔trace correlation
-works in whatever backend you route to.
+Every structured log carries `trace_id` / `span_id`, so log↔trace correlation works in whatever backend you route to.
 
 ## Running locally
 
@@ -103,7 +97,7 @@ contains the key. Copy just the key:
 cp .env.example .env
 ```
 
-```bash
+```
 # .env
 OPAMP_ENDPOINT=wss://app.bindplane.com/v1/opamp
 OPAMP_SECRET_KEY=<paste it here>
@@ -115,8 +109,8 @@ practice the secret key is the only value you fill in. Then bring up the app, a
 load generator, and the collector:
 
 ```bash
-make up                  # docker compose up --build -d
-make logs                # tail the collector
+# docker compose up --build -d
+make up
 ```
 
 Confirm it works:
@@ -125,22 +119,26 @@ Confirm it works:
 curl -s localhost:8080/healthz
 curl -sX POST localhost:8080/api/orders -d '{"sku":"SKU-1002","quantity":2}'
 
-# the collector's own logs
-docker logs bdot-collector | tail -20
+# tail the collector
+make logs
 ```
 
 The collector should appear in the UI under **Agents** within a few seconds,
 labelled `app=checkout, env=demo`.
 
-Tear down, log volume included, with `make down`. Every target is Docker-only;
-`make help` lists them.
+Tear down, log volume included:
+```bash
+# docker compose down -v
+make down 
+```
 
 ### Configuration
 
-Every variable is optional, and `docker-compose.yaml` already sets the ones that
-differ inside the containers — see it and `.env.example` for the full list with
-defaults. `ERROR_RATE` and friends set the chaos dials' starting values; the
-three that are worth knowing about:
+Every variable is optional. `.env.example` covers the three OpAMP variables that the
+collector needs, and `docker-compose.yaml` sets the app variables that need
+non-default values inside the containers — `ERROR_RATE`, `PII_RATE`,
+`PANIC_RATE` and `NOISE_LOGS` among them, seeding the chaos dials that
+`/admin/chaos` tunes at runtime. The three worth knowing about:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -154,6 +152,7 @@ three that are worth knowing about:
 ### Endpoints
 
 ```
+GET  /                      service info; 404s every other path
 GET  /healthz
 GET  /api/products
 POST /api/orders            {"sku":"SKU-1002","quantity":2}
@@ -161,6 +160,10 @@ GET  /api/orders/{id}
 GET  /admin/chaos
 POST /admin/chaos
 ```
+
+About 2% of the generated traffic asks for `/wp-admin/login.php`, so there is a
+steady trickle of 404s and `route not found` WARN records to filter or route on
+— status code in the access log, severity everywhere else.
 
 ## Building the pipeline
 
@@ -182,18 +185,22 @@ add:
    ```
    ^(?P<client_ip>\S+) \S+ (?P<user>\S+) \[(?P<ts>[^\]]+)\] "(?P<method>\S+) (?P<path>\S+) (?P<proto>[^"]+)" (?P<status>\d{3}) (?P<bytes>\d+) "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)" (?P<duration_s>[\d.]+)$
    ```
+   `user` holds the shopper's email address whenever `pii_rate` fires and `-`
+   otherwise, so this source is a masking target as well as a parsing one.
 4. **File** — path `/var/log/checkout/runtime.log`, with multiline enabled and
    line start pattern `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}`. Without this,
-   each panic arrives as a dozen orphaned single-line records.
+   each panic arrives as a dozen orphaned single-line records. The dump also
+   carries a `request context:` line of card numbers and tokens, so masking here
+   only works once recombination does.
 
 *Processors worth adding, in this order*
 
 | Processor | Why |
 |---|---|
-| **Mask Sensitive Data** | Card numbers, SSNs and bearer tokens go downstream redacted while the raw file on disk stays untouched |
-| **Filter by Severity / Sampling** | Drop the DEBUG flood and watch the throughput graph fall — the cost conversation |
+| **Mask Sensitive Data** | Card numbers, SSNs and bearer tokens go downstream redacted while the raw file on disk stays untouched. PII reaches all four surfaces, so it has to be masked on all four |
+| **Filter by Severity / Sampling** | Drop the DEBUG flood and watch the throughput graph fall |
 | **Delete Attribute / Aggregate Metrics** | Strip `customer.id` back off the metrics it inflates |
-| **Add Fields** | Stamp `team`, `cost_center` — the governance angle |
+| **Add Fields** | Stamp `team`, `cost_center` |
 
 *Destinations* — Bindplane's own **Dev Null** or a **File** destination is
 enough to demo the mechanics; add a second destination and route by severity
@@ -220,7 +227,7 @@ YAML file on a box cannot do.
 dials you name. Change the shape of the data mid-conversation, then show the
 processor absorbing it.
 
-| Dial | Meaning | `make` shortcut, and what it demos |
+| Dial | Meaning | `make` shortcut |
 |---|---|---|
 | `noise_logs_per_request` | Extra DEBUG lines per request | `chaos-noise` → 60, a ~20× spike; filter / sample / reduce |
 | `pii_rate` | Fraction logging card numbers, SSNs, emails, bearer tokens | `chaos-pii` → every request; mask sensitive data |
@@ -258,6 +265,7 @@ curl -sX POST localhost:8080/admin/chaos -d '{"pii_rate":0.5,"extra_latency_ms":
 | Changed the pipeline in Bindplane, nothing changed | The configuration has to be *rolled out* to the agent, not just saved. |
 | No file logs at all | `LOG_DIR` unset or not writable. In Docker both containers must share the `applogs` volume. |
 | Code change not taking effect | `make up` passes `--build`, but a bare `docker compose up -d` does not rebuild the image. |
+| `make chaos-noise` does nothing | The noise is DEBUG. If `LOG_LEVEL` is above `debug` the records are never emitted in the first place. |
 
 ## Notes
 

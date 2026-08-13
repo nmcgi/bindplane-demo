@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/nmcgi/bindplane-demo/internal/scenario"
 )
 
 func main() {
@@ -130,7 +132,9 @@ func do(client *http.Client, method, url, body string) error {
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("User-Agent", "bindplane-demo-loadgen/1.0")
+	// A different agent per request, so the access log's user_agent field is
+	// worth pulling out with a regex.
+	req.Header.Set("User-Agent", scenario.RandomUserAgent())
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

@@ -1,4 +1,4 @@
-module github.com/noahmcgivern/bindplane-demo
+module github.com/nmcgi/bindplane-demo
 
 go 1.24.0
 

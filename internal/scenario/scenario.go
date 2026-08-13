@@ -180,6 +180,11 @@ func NewCustomer() Customer {
 // RandomProduct returns a catalog item.
 func RandomProduct() Product { return Catalog[rand.IntN(len(Catalog))] }
 
+// RandomUserAgent returns one of the browser/mobile/CLI agents. The load
+// generator sends these so the access log's user_agent field is worth
+// extracting with a regex instead of being one constant string.
+func RandomUserAgent() string { return pick(agents) }
+
 // PaymentMethods are the ways an order can be paid for.
 var PaymentMethods = []string{"credit_card", "paypal", "apple_pay", "gift_card"}
 
@@ -235,10 +240,21 @@ func RandomNoise() (msg string, key string, value string) {
 // with embedded newlines so that naive line-based collection splits it into
 // a dozen useless log records -- which is exactly the problem Bindplane's
 // multiline / recombine configuration solves on stage.
-func StackTrace(orderID string) string {
+//
+// When leak is non-nil the dump carries a "request context" line full of card
+// numbers and tokens. That is the hardest masking case there is: the PII sits
+// in the middle of a body that only exists after multiline recombination, so
+// the two processors have to work in the right order.
+func StackTrace(orderID string, leak *Customer) string {
+	var reqCtx string
+	if leak != nil {
+		reqCtx = fmt.Sprintf(
+			"request context: customer=%s email=%s card=%s ssn=%s authorization=%s\n",
+			leak.ID, leak.Email, leak.CardNum, leak.SSN, leak.AuthTok)
+	}
 	return fmt.Sprintf(`panic: runtime error: invalid memory address or nil pointer dereference [order %s]
 [signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1c2f]
-
+%s
 goroutine %d [running]:
 github.com/storefront/checkout/internal/payment.(*Gateway).Authorize(0x0, {0xc0000b4120, 0x18})
 	/src/internal/payment/gateway.go:214 +0x3f
@@ -247,7 +263,7 @@ github.com/storefront/checkout/internal/order.(*Service).Submit(0xc0001a4000, {0
 net/http.HandlerFunc.ServeHTTP(0xc0000d2040, {0x7f3120, 0xc0001b6000}, 0xc0001c2200)
 	/usr/local/go/src/net/http/server.go:2166 +0x2f
 net/http.(*ServeMux).ServeHTTP(0xc0000c8000, {0x7f3120, 0xc0001b6000}, 0xc0001c2200)
-	/usr/local/go/src/net/http/server.go:2683 +0x1ae`, orderID, 1000+rand.IntN(9000))
+	/usr/local/go/src/net/http/server.go:2683 +0x1ae`, orderID, reqCtx, 1000+rand.IntN(9000))
 }
 
 // Jitter returns a duration around base, +/- 40 percent.

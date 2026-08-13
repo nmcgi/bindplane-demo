@@ -16,6 +16,7 @@ package applog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -69,10 +70,15 @@ func Setup(opts Options) (*Pipeline, error) {
 	p := &Pipeline{}
 
 	handlerOpts := &slog.HandlerOptions{Level: opts.Level}
-	var handlers []slog.Handler
+
+	// flat holds the sinks that need trace_id/span_id stamped in as plain
+	// attributes. The OTLP bridge is kept out of this list because it carries
+	// trace context natively -- wrapping it too would duplicate the IDs on
+	// every OTLP record.
+	var flat []slog.Handler
 
 	if opts.Stdout {
-		handlers = append(handlers, slog.NewJSONHandler(os.Stdout, handlerOpts))
+		flat = append(flat, slog.NewJSONHandler(os.Stdout, handlerOpts))
 	}
 
 	if opts.Dir != "" {
@@ -85,7 +91,7 @@ func Setup(opts Options) (*Pipeline, error) {
 			return nil, err
 		}
 		p.closers = append(p.closers, appFile)
-		handlers = append(handlers, slog.NewJSONHandler(appFile, handlerOpts))
+		flat = append(flat, slog.NewJSONHandler(appFile, handlerOpts))
 
 		accessFile, err := openAppend(filepath.Join(opts.Dir, "access.log"))
 		if err != nil {
@@ -102,6 +108,11 @@ func Setup(opts Options) (*Pipeline, error) {
 		p.Raw = &RawLog{w: rawFile}
 	}
 
+	handlers := make([]slog.Handler, 0, len(flat)+1)
+	for _, h := range flat {
+		handlers = append(handlers, &traceContextHandler{next: h})
+	}
+
 	if opts.LoggerProvider != nil {
 		handlers = append(handlers, otelslog.NewHandler(opts.ServiceName,
 			otelslog.WithLoggerProvider(opts.LoggerProvider)))
@@ -115,8 +126,8 @@ func Setup(opts Options) (*Pipeline, error) {
 		p.Raw = &RawLog{w: io.Discard}
 	}
 
-	h := &traceContextHandler{next: &fanoutHandler{handlers: handlers}}
-	p.Logger = slog.New(h).With(slog.String("service", opts.ServiceName))
+	p.Logger = slog.New(&fanoutHandler{handlers: handlers}).
+		With(slog.String("service", opts.ServiceName))
 	return p, nil
 }
 
@@ -144,6 +155,10 @@ func (f *fanoutHandler) Enabled(ctx context.Context, l slog.Level) bool {
 }
 
 func (f *fanoutHandler) Handle(ctx context.Context, r slog.Record) error {
+	// Every sink is attempted even if an earlier one fails. Returning on the
+	// first error would mean a full disk on app.json silently takes stdout and
+	// OTLP down with it, and the whole point here is four independent surfaces.
+	var errs []error
 	for _, h := range f.handlers {
 		if !h.Enabled(ctx, r.Level) {
 			continue
@@ -151,10 +166,10 @@ func (f *fanoutHandler) Handle(ctx context.Context, r slog.Record) error {
 		// Each handler gets its own copy; slog.Record is not safe to hand to
 		// multiple consumers unmodified.
 		if err := h.Handle(ctx, r.Clone()); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (f *fanoutHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -177,9 +192,10 @@ func (f *fanoutHandler) WithGroup(name string) slog.Handler {
 // trace correlation
 // ---------------------------------------------------------------------------
 
-// traceContextHandler stamps trace_id/span_id onto the text and file sinks.
-// The OTLP bridge already carries trace context natively, but the flat JSON
-// logs need the IDs inline so they can be correlated in a backend.
+// traceContextHandler stamps trace_id/span_id onto one flat sink. It wraps the
+// stdout and app.json handlers individually rather than the whole fan-out,
+// because the OTLP bridge already carries trace context natively and would end
+// up with the IDs twice.
 type traceContextHandler struct{ next slog.Handler }
 
 func (t *traceContextHandler) Enabled(ctx context.Context, l slog.Level) bool {
