@@ -14,7 +14,7 @@ flowchart LR
     you["curl /admin/chaos"]
 
     subgraph compose["docker compose"]
-        direction TB
+        direction LR
         lg["`checkout-loadgen
         ~5 rps, bursts`"]
         app["checkout-service
