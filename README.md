@@ -1,20 +1,73 @@
 # checkout-service — a Bindplane demo workload
 
-A small Go storefront API that emits **logs, metrics and traces continuously**, in
-several deliberately different shapes, so there is something real to point a
-[Bindplane](https://bindplane.com) pipeline at.
+A small Go storefront API that emits **logs, metrics and traces continuously** in
+the messy shapes Bindplane exists to clean up — unparsed text logs, PII in log
+bodies, multi-line stack traces, floods of low-value DEBUG, metrics whose
+cardinality you can blow up on command. Every one of those knobs is adjustable
+at runtime over HTTP, while the [Bindplane](https://bindplane.com) pipeline is
+running.
 
-The interesting part is not the app. It is that the app produces exactly the
-messy telemetry Bindplane exists to clean up — unparsed text logs, PII in log
-bodies, multi-line stack traces, a flood of low-value DEBUG, and metrics whose
-cardinality you can blow up on command — and every one of those knobs is
-adjustable at runtime over HTTP while the pipeline is running.
+## Infrastructure
 
-- [What it emits](#what-it-emits)
-- [Running locally](#running-locally)
-- [Instrumenting with BDOT](#instrumenting-with-bdot)
-- [Driving the demo](#driving-the-demo)
-- [Troubleshooting](#troubleshooting)
+```mermaid
+flowchart LR
+    you["curl /admin/chaos"]
+
+    subgraph compose["docker compose"]
+        direction TB
+        lg["`checkout-loadgen
+        ~5 rps, bursts`"]
+        app["checkout-service
+        Go + OTel SDK
+        :8080"]
+        vol[("applogs volume
+        app.json · access.log
+        runtime.log")]
+        col["bdot-collector
+        OTLP
+        :4317 / :4318"]
+        lg -->|"HTTP :8080"| app
+        app -->|"OTLP gRPC
+        logs · metrics · traces"| col
+        app -->|"writes"| vol
+        vol -->|"ro mount
+        /var/log/checkout"| col
+    end
+
+    cloud["app.bindplane.com"]
+    dest[("destination")]
+
+    you --> app
+    col <-.->|"`OpAMP wss
+    pipeline config`"| cloud
+    col -->|"`per the config
+    you built`"| dest
+
+    classDef ext fill:#f5f5f5,stroke:#999,color:#111,stroke-dasharray:4 3
+    class cloud,dest ext
+```
+
+Three containers, one volume. Solid arrows are telemetry; the dashed one is
+OpAMP — the collector ships with no pipeline of its own and receives its entire
+configuration from Bindplane, which is why nothing downstream is pinned in this
+repo.
+
+| Container | What it does |
+|---|---|
+| `checkout-service` | The API, on `localhost:8080`. Writes log files to the shared `applogs` volume. |
+| `checkout-loadgen` | ~5 rps of mixed traffic, tripling for 20s every 2 minutes so throughput graphs have shape. |
+| `bdot-collector` | BDOT collector. OTLP on `4317`/`4318`, health on `13133`, zPages on `55679`. Mounts `applogs` read-only at `/var/log/checkout`. |
+
+### Project Layout
+
+```
+cmd/server          the service
+cmd/loadgen         traffic generator (bursts every 2 minutes)
+internal/telemetry  OTel SDK setup: resource + logs/metrics/traces exporters
+internal/applog     slog fan-out: stdout, JSON file, access log, raw text, OTLP
+internal/scenario   chaos dials + fake customers, products, failures, panics
+internal/api        HTTP handlers, spans, metric instruments
+```
 
 ## What it emits
 
@@ -36,126 +89,15 @@ works in whatever backend you route to.
 **Docker** with Compose v2 is the only prerequisite — the Go toolchain lives
 inside the build image, so you never need it installed.
 
-Put your install secret key in `.env` (see
-[Instrumenting with BDOT](#instrumenting-with-bdot)), then bring up the app, a
-load generator, and a BDOT collector that Bindplane configures for you:
+The collector is **BDOT**, the Bindplane Distribution for OpenTelemetry — an
+OTel Collector with extra receivers/processors plus an OpAMP client, so
+[app.bindplane.com](https://app.bindplane.com) can manage it remotely. This repo
+runs it in **managed mode only**: nothing else to stand up, and no YAML here to
+drift out of sync with the UI.
 
-```bash
-cp .env.example .env     # paste OPAMP_SECRET_KEY
-make up                  # docker compose up --build -d
-make logs                # tail the collector
-```
-
-```mermaid
-flowchart LR
-    you["you<br/>curl /admin/chaos"]
-    lg["checkout-loadgen<br/>~5 rps, bursts"]
-
-    subgraph compose["docker compose"]
-        direction TB
-        app["checkout-service<br/>Go + OTel SDK · :8080"]
-        vol[("applogs volume<br/>app.json · access.log<br/>runtime.log")]
-        col["bdot-collector<br/>OTLP :4317 / :4318"]
-        app -->|"OTLP gRPC<br/>logs · metrics · traces"| col
-        app -->|"writes"| vol
-        vol -->|"ro mount<br/>/var/log/checkout"| col
-    end
-
-    cloud["Bindplane Cloud<br/>app.bindplane.com"]
-    dest[("your destination")]
-
-    you --> app
-    lg -->|"HTTP :8080"| app
-    col <-.->|"OpAMP wss<br/>pipeline config"| cloud
-    col -->|"per the config<br/>you built"| dest
-
-    classDef ext fill:#f5f5f5,stroke:#999,color:#111,stroke-dasharray:4 3
-    class cloud,dest ext
-```
-
-Solid arrows are telemetry. The dashed one is OpAMP: the collector ships with
-no pipeline of its own and receives its entire configuration from Bindplane,
-which is why nothing downstream is pinned in this repo.
-
-Confirm it works:
-
-```bash
-curl -s localhost:8080/healthz
-curl -sX POST localhost:8080/api/orders -d '{"sku":"SKU-1002","quantity":2}'
-
-# the collector's own logs; agent should also show Connected in the UI
-docker logs bdot-collector | tail -20
-```
-
-Tear down (including the log volume):
-
-```bash
-make down
-```
-
-The three services:
-
-| Container | What it does |
-|---|---|
-| `checkout-service` | The API, on `localhost:8080`. Writes log files to the shared `applogs` volume. |
-| `checkout-loadgen` | ~5 rps of mixed traffic, tripling for 20s every 2 minutes so throughput graphs have shape. |
-| `bdot-collector` | BDOT collector. OTLP on `4317`/`4318`, health on `13133`, zPages on `55679`. Mounts `applogs` read-only at `/var/log/checkout`. |
-
-### Make targets
-
-Every target is Docker-only; `make help` prints this list.
-
-| Target | What it does |
-|---|---|
-| `up` | App + loadgen + a collector managed by Bindplane Cloud (needs `.env`) |
-| `logs` | Tail the collector |
-| `down` | Stop everything and remove volumes |
-| `chaos`, `chaos-*` | Show or change the live telemetry dials |
-
-### Configuration
-
-All environment variables, all optional. `docker-compose.yaml` already sets
-the ones that differ inside the containers (`LOG_DIR=/var/log/checkout`,
-`OTEL_EXPORTER_OTLP_ENDPOINT=collector:4317`); the defaults below are what the
-binary uses on its own.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `PORT` | `8080` | HTTP listen port |
-| `OTEL_SERVICE_NAME` | `checkout-service` | `service.name` resource attribute |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | Collector OTLP **gRPC** endpoint, `host:port` (no scheme) |
-| `OTEL_EXPORTER_OTLP_INSECURE` | `true` | `false` to require TLS |
-| `SERVICE_VERSION` | `1.4.2` | `service.version` |
-| `DEPLOYMENT_ENV` | `demo` | `deployment.environment.name` |
-| `LOG_DIR` | `./logs` | Where the three log files go; empty disables file logging |
-| `LOG_LEVEL` | `debug` | `debug` / `info` / `warn` / `error` |
-| `LOG_STDOUT` | `true` | JSON logs to stdout as well |
-| `ERROR_RATE`, `PII_RATE`, `PANIC_RATE`, `NOISE_LOGS`, `EXTRA_LATENCY_MS`, `HIGH_CARDINALITY` | see below | Starting values for the chaos dials |
-
-### Endpoints
-
-```
-GET  /healthz
-GET  /api/products
-POST /api/orders            {"sku":"SKU-1002","quantity":2}
-GET  /api/orders/{id}
-GET  /admin/chaos
-POST /admin/chaos
-```
-
-## Instrumenting with BDOT
-
-**BDOT** is the Bindplane Distribution for OpenTelemetry — an OTel Collector
-with extra receivers/processors plus an OpAMP client, so Bindplane can manage
-its configuration remotely. This repo runs it in **managed mode only**: the
-collector ships with no pipeline of its own and gets everything from
-[app.bindplane.com](https://app.bindplane.com) over a websocket. Nothing else
-to stand up, and no YAML in this repo to drift out of sync with the UI.
-
-**a. Get an install secret key.** In the UI: **Agents → Install Agent**. Choose
-any platform; the command it prints contains the secret key. Copy just the key.
-
-**b. Point the collector at it:**
+That makes an install secret key the one thing you have to supply. In the UI:
+**Agents → Install Agent** — choose any platform, and the command it prints
+contains the key. Copy just the key:
 
 ```bash
 cp .env.example .env
@@ -168,30 +110,65 @@ OPAMP_SECRET_KEY=<paste it here>
 OPAMP_LABELS=app=checkout,env=demo,ephemeral=true
 ```
 
-The endpoint is already the default in `docker-compose.yaml`, so in practice
-the secret key is the only value you have to fill in.
-
-**c. Start the stack:**
+The endpoint and labels are already defaulted in `docker-compose.yaml`, so in
+practice the secret key is the only value you fill in. Then bring up the app, a
+load generator, and the collector:
 
 ```bash
-make up
+make up                  # docker compose up --build -d
+make logs                # tail the collector
 ```
 
-The collector should appear in **Agents** within a few seconds, labelled
-`app=checkout, env=demo`. If it does not, check `docker logs bdot-collector`
-for `Starting In Managed Mode` followed by a connection error.
+Confirm it works:
 
-The four environment variables that matter, all set in `docker-compose.yaml`:
+```bash
+curl -s localhost:8080/healthz
+curl -sX POST localhost:8080/api/orders -d '{"sku":"SKU-1002","quantity":2}'
 
-| Variable | Purpose |
-|---|---|
-| `OPAMP_ENDPOINT` | Bindplane Cloud OpAMP websocket URL |
-| `OPAMP_SECRET_KEY` | Enrolls the agent |
-| `OPAMP_LABELS` | Comma-separated labels; this is how configurations get targeted at fleets |
-| `MANAGER_YAML_PATH` | Where the agent persists its identity across restarts. Leaving it unset drops the collector into standalone mode, which this setup never wants |
+# the collector's own logs
+docker logs bdot-collector | tail -20
+```
 
-**d. Build the configuration.** In the UI, **Configurations → New**, platform
-Linux, then add:
+The collector should appear in the UI under **Agents** within a few seconds,
+labelled `app=checkout, env=demo`.
+
+Tear down, log volume included, with `make down`. Every target is Docker-only;
+`make help` lists them.
+
+### Configuration
+
+Every variable is optional, and `docker-compose.yaml` already sets the ones that
+differ inside the containers — see it and `.env.example` for the full list with
+defaults. `ERROR_RATE` and friends set the chaos dials' starting values; the
+three that are worth knowing about:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOG_DIR` | `./logs` | Where the three log files go; empty disables file logging |
+| `LOG_LEVEL` | `debug` | `debug` / `info` / `warn` / `error` |
+| `MANAGER_YAML_PATH` | set in compose | Where the collector persists its identity. Unset drops it into standalone mode, which this setup never wants |
+
+`OPAMP_LABELS` is how Bindplane targets configurations at fleets, and
+`OPAMP_SECRET_KEY` is the only value you must supply yourself.
+
+### Endpoints
+
+```
+GET  /healthz
+GET  /api/products
+POST /api/orders            {"sku":"SKU-1002","quantity":2}
+GET  /api/orders/{id}
+GET  /admin/chaos
+POST /admin/chaos
+```
+
+## Building the pipeline
+
+With the stack up and the agent enrolled, everything below happens in the
+Bindplane UI — none of it lives in this repo.
+
+**a. Create the configuration.** **Configurations → New**, platform Linux, then
+add:
 
 *Sources*
 
@@ -211,18 +188,18 @@ Linux, then add:
 
 *Processors worth adding, in this order*
 
-| Processor | Why, and how to make it visible |
+| Processor | Why |
 |---|---|
-| **Mask Sensitive Data** | Run `make chaos-pii` first so every request leaks a card number, SSN and bearer token. Add the processor, redeploy, show them gone downstream while the raw file on disk is untouched. |
-| **Filter by Severity / Sampling** | Run `make chaos-noise` for a ~20× volume spike, then drop DEBUG and watch the throughput graph fall. This is the cost conversation. |
-| **Delete Attribute / Aggregate Metrics** | Run `make chaos-cardinality` to attach `customer.id` to every metric, then strip it back off. |
-| **Add Fields** | Stamp `team`, `cost_center` — the governance angle. |
+| **Mask Sensitive Data** | Card numbers, SSNs and bearer tokens go downstream redacted while the raw file on disk stays untouched |
+| **Filter by Severity / Sampling** | Drop the DEBUG flood and watch the throughput graph fall — the cost conversation |
+| **Delete Attribute / Aggregate Metrics** | Strip `customer.id` back off the metrics it inflates |
+| **Add Fields** | Stamp `team`, `cost_center` — the governance angle |
 
 *Destinations* — Bindplane's own **Dev Null** or a **File** destination is
 enough to demo the mechanics; add a second destination and route by severity
 to show fan-out.
 
-**e. Roll it out.** Attach the configuration to the agent and deploy.
+**b. Roll it out.** Attach the configuration to the agent and deploy.
 
 To show fleet management, run more than one collector and push a single config
 change to all of them by label. Compose refuses to scale a service that has a
@@ -243,28 +220,21 @@ YAML file on a box cannot do.
 dials you name. Change the shape of the data mid-conversation, then show the
 processor absorbing it.
 
-```bash
-make chaos               # show current dials
-make chaos-noise         # 60 DEBUG lines per request  → filter / sample / reduce
-make chaos-pii           # PII on every request        → mask sensitive data
-make chaos-errors        # 50% failures + stack traces → multiline, severity routing
-make chaos-slow          # +1.5s per payment           → latency histogram moves
-make chaos-cardinality   # customer_id on metrics      → delete attribute / aggregate
-make chaos-reset
-```
+| Dial | Meaning | `make` shortcut, and what it demos |
+|---|---|---|
+| `noise_logs_per_request` | Extra DEBUG lines per request | `chaos-noise` → 60, a ~20× spike; filter / sample / reduce |
+| `pii_rate` | Fraction logging card numbers, SSNs, emails, bearer tokens | `chaos-pii` → every request; mask sensitive data |
+| `error_rate` | Fraction of orders that fail (declines, timeouts, 429s, DB resets) | `chaos-errors` → 50% failures, with `panic_rate` 0.25 |
+| `panic_rate` | Fraction that dump a multi-line Go stack trace | ↑ same target; multiline, severity routing |
+| `extra_latency_ms` | Added to every payment call | `chaos-slow` → +1.5s; latency histogram moves |
+| `high_cardinality` | Adds `customer.id` to metric attributes | `chaos-cardinality`; delete attribute / aggregate |
+
+`make chaos` prints the current values, `make chaos-reset` returns to baseline,
+and anything the targets do not cover you can set by hand:
 
 ```bash
-curl -sX POST localhost:8080/admin/chaos -d '{"noise_logs_per_request":60}'
+curl -sX POST localhost:8080/admin/chaos -d '{"pii_rate":0.5,"extra_latency_ms":400}'
 ```
-
-| Dial | Meaning |
-|---|---|
-| `error_rate` | Fraction of orders that fail (declines, timeouts, 429s, DB resets) |
-| `panic_rate` | Fraction that dump a multi-line Go stack trace |
-| `noise_logs_per_request` | Extra DEBUG lines per request |
-| `pii_rate` | Fraction logging card numbers, SSNs, emails, bearer tokens |
-| `extra_latency_ms` | Added to every payment call |
-| `high_cardinality` | Adds `customer.id` to metric attributes |
 
 ### A narrative that works
 
@@ -288,17 +258,6 @@ curl -sX POST localhost:8080/admin/chaos -d '{"noise_logs_per_request":60}'
 | Changed the pipeline in Bindplane, nothing changed | The configuration has to be *rolled out* to the agent, not just saved. |
 | No file logs at all | `LOG_DIR` unset or not writable. In Docker both containers must share the `applogs` volume. |
 | Code change not taking effect | `make up` passes `--build`, but a bare `docker compose up -d` does not rebuild the image. |
-
-## Layout
-
-```
-cmd/server          the service
-cmd/loadgen         traffic generator (bursts every 2 minutes)
-internal/telemetry  OTel SDK setup: resource + logs/metrics/traces exporters
-internal/applog     slog fan-out: stdout, JSON file, access log, raw text, OTLP
-internal/scenario   chaos dials + fake customers, products, failures, panics
-internal/api        HTTP handlers, spans, metric instruments
-```
 
 ## Notes
 

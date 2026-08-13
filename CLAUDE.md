@@ -101,7 +101,7 @@ format and the pipeline keeps running while records silently stop matching.
 - `RawLog.Write`'s RFC3339 prefix ↔ the multiline `line_start_pattern` on `runtime.log`
 - slog's `time` / `level` / `msg` keys ↔ the JSON parser and severity mapping on `app.json`
 
-The README's "Build the configuration" step is the only written record of those
+The README's "Building the pipeline" section is the only written record of those
 expectations. **Update it in the same change as any log-format edit**, otherwise
 the next person configures a pipeline against a format that no longer exists.
 
